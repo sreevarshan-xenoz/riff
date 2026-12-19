@@ -39,6 +39,10 @@ by itself and says plainly when it is not running; in private mode FRIDAY keeps 
 To have riff open when you sign in, use Settings, Open when you sign in (off, in a window,
 minimized or in the tray).
 
+FRIDAY OS releases after 0.32.2 offer riff in the installer's Apps step, ticked by default,
+with its own "start in the tray at login" line. The installer downloads this release's
+portable build and checks it against a checksum FRIDAY pins; riff then updates itself as above.
+
 ## Running headless
 
 Start the daemon with the silent `NullSink` on a Unix domain socket (default `$XDG_RUNTIME_DIR/riff/riff.sock`, mode `0600`; on Windows the daemon serves the named pipe `\\.\pipe\riff` instead, or the one named by `--pipe`):
