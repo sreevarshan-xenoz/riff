@@ -1,0 +1,91 @@
+name: Upstream check
+
+# Once a week: has ytm-rs, which apps/riff is made from, moved on since the commit
+# apps/riff/UPSTREAM.md records? If so, one issue says how far ("Upstream ytm-rs has N
+# new commits"), opened the first time and updated after that. Bringing the changes in is
+# done by hand with scripts/sync-upstream.mjs (docs/RELEASING.md).
+on:
+  schedule:
+    # Mondays, off the hour: GitHub delays or drops scheduled runs near it.
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # --check exits 0 when upstream is ahead, 1 when up to date, anything else on error.
+      - name: Compare with upstream
+        id: check
+        run: |
+          set +e
+          node scripts/sync-upstream.mjs --check > upstream.txt 2>&1
+          code=$?
+          set -e
+          cat upstream.txt
+          case $code in
+            0) echo "behind=true" >> "$GITHUB_OUTPUT" ;;
+            1) echo "behind=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::the check failed"; exit 1 ;;
+          esac
+          count=$(sed -n 's/^upstream has \([0-9][0-9]*\) new commit.*/\1/p' upstream.txt)
+          echo "count=${count:-0}" >> "$GITHUB_OUTPUT"
+
+      # The open issue, by its title: there is only ever one.
+      - name: Find the issue
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          number=$(gh issue list --state open --limit 100 --search 'in:title "Upstream ytm-rs has"' --json number,title \
+            --jq '[.[] | select(.title | startswith("Upstream ytm-rs has "))][0].number // empty')
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      # Upstream's commit subjects go in a code block: they are other people's text, and
+      # must not mention anyone or link issues here.
+      - name: Open or update the issue
+        if: steps.check.outputs.behind == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COUNT: ${{ steps.check.outputs.count }}
+          NUMBER: ${{ steps.issue.outputs.number }}
+        run: |
+          title="Upstream ytm-rs has $COUNT new commits"
+          {
+            echo "ytm-rs, which \`apps/riff\` is made from, has $COUNT new commit(s) since the one \`apps/riff/UPSTREAM.md\` records."
+            echo
+            echo '```'
+            sed -n '/^recorded upstream commit:/p; /^upstream is at:/p' upstream.txt
+            echo
+            sed -n 's/^  //p' upstream.txt | tr '`' "'" | head -n 300
+            echo '```'
+            echo
+            echo "To bring them in, on a new branch: \`node scripts/sync-upstream.mjs --dry-run\`, then \`node scripts/sync-upstream.mjs\`, build, test and open a pull request. See \`docs/RELEASING.md\`."
+            echo
+            echo "This issue is updated by the weekly \"Upstream check\" workflow, and closed by it once \`UPSTREAM.md\` records upstream's latest commit."
+          } > body.md
+          if [ -n "$NUMBER" ]; then
+            gh issue edit "$NUMBER" --title "$title" --body-file body.md
+          else
+            gh issue create --title "$title" --body-file body.md
+          fi
+
+      - name: Close the issue when up to date
+        if: steps.check.outputs.behind == 'false' && steps.issue.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NUMBER: ${{ steps.issue.outputs.number }}
+        run: gh issue close "$NUMBER" --comment "Up to date with upstream again."

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Riff
+GenericName=Music Player
+Comment=Native YouTube Music client
+Exec=riff %u
+Icon=dev.riff.Riff
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=youtube;music;player;
+StartupWMClass=dev.riff.Riff
+MimeType=x-scheme-handler/riff;

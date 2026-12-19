@@ -1,0 +1,44 @@
+[package]
+name = "riff-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["source-audius", "source-jamendo", "source-archive", "source-ytdlp", "source-subsonic", "source-jellyfin"]
+device = ["riff-core/device"]
+source-audius = ["riff-core/source-audius"]
+source-jamendo = ["riff-core/source-jamendo"]
+source-archive = ["riff-core/source-archive"]
+source-ytdlp = ["riff-core/source-ytdlp"]
+source-subsonic = ["riff-core/source-subsonic"]
+source-jellyfin = ["riff-core/source-jellyfin"]
+source-radio = ["riff-core/source-radio"]
+source-podcast = ["riff-core/source-podcast"]
+source-ccmixter = ["riff-core/source-ccmixter"]
+mpris = ["dep:souvlaki"]
+
+[dependencies]
+base64 = "0.22"
+csv = "1"
+riff-core = { path = "../riff-core", default-features = false }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+url = "2"
+wiremock = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"], optional = true }

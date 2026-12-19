@@ -1,0 +1,42 @@
+[package]
+name = "riff-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["source-audius", "source-jamendo", "source-archive", "source-ytdlp", "source-subsonic", "source-jellyfin"]
+device = ["dep:rodio"]
+source-audius = []
+source-jamendo = []
+source-archive = []
+source-ytdlp = ["tokio/io-util", "tokio/process"]
+source-subsonic = ["dep:getrandom", "dep:md5"]
+source-jellyfin = []
+source-radio = []
+source-podcast = ["dep:md5", "dep:quick-xml"]
+source-ccmixter = []
+
+[dependencies]
+async-trait = "0.1"
+getrandom = { version = "0.4", optional = true }
+lofty = "0.26"
+md5 = { version = "0.8", optional = true }
+quick-xml = { version = "0.38", features = ["serialize"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rodio = { version = "0.19", optional = true }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.5", features = ["aac", "alac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6"

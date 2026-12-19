@@ -1,0 +1,4 @@
+# The Ed25519 public keys Riff's updater trusts, one per line as 64 hex characters.
+# An update installs only if its signature verifies against one of them.
+# Only public keys belong here. See docs/RELEASING.md for how to rotate them.
+c743907ccc52773908b4bb88b58a1837f1d9a33fc32ea9e43fbf3e1d91dfc050

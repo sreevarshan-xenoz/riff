@@ -1,0 +1,5 @@
+This is the portable Riff. While this file sits next to the riff binary, the app
+keeps its settings and caches in the "data" folder here. Sign-ins are kept in your keyring (or, without one, in the data folder).
+
+Delete this file to use the normal location (~/.local/share/riff) instead, or run
+./install.sh from the regular download to install Riff for your user.

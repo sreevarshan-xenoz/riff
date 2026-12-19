@@ -1,0 +1,2 @@
+A file signed with scripts/riff-release-sign.mjs and the release key, to check that the app
+verifies what the release workflow signs. Sign it again when the key changes.

@@ -1,0 +1,4 @@
+This is the portable Riff. While this file sits next to riff.exe, the app keeps
+its settings and caches in the "data" folder here.
+
+Delete this file to use the normal location (%APPDATA%\riff) instead.

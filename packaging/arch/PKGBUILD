@@ -1,0 +1,70 @@
+# Riff, built from the tagged source. Not published to the AUR by anything here: after a
+# release, bump pkgver (it must equal apps/riff/Cargo.toml's version), run `updpkgsums`
+# (the tag's tarball is not a release file, so no workflow can fill its checksum) and
+# push to the AUR by hand. The AUR's source is GitHub's tarball of the tag.
+#
+# The same app is built for pacman by apps/riff/linux/arch.sh (the install layout below
+# is the same, and `pacman.txt` is what tells the app a package manager owns it, so it
+# never updates itself).
+pkgname=riff
+# Every Riff package has epoch 1, as the .deb and .rpm do (apps/riff/linux/arch.sh).
+epoch=1
+pkgver=0.4.1
+pkgrel=1
+pkgdesc='Music player for YouTube Music'
+arch=('x86_64')
+url='https://github.com/sreevarshan-xenoz/riff'
+# The app is GPL-3.0-only and links riff-core, which is AGPL-3.0-only (the repository's
+# LICENSE); the result is conveyed under the terms of both (apps/riff/RIFF-CHANGES.md,
+# "Licence"), `GPL-3.0-only AND AGPL-3.0-only`. Apache-2.0 stays because the binary has
+# OpenSSL 3 built in (the vendored openssl-src, linux/LICENSE-openssl.txt).
+license=('GPL-3.0-only' 'AGPL-3.0-only' 'Apache-2.0')
+# Linked: alsa-lib, gtk3, webkit2gtk-4.1 (the sign-in and lyrics windows). Loaded at run
+# time: libayatana-appindicator (the tray), libxkbcommon-x11 (without it the window can't
+# open on X11). gst-plugins-good: WebKitGTK plays sound through it and sign-in freezes
+# without it. dbus: `dbus-send` and the MPRIS/notification bus. desktop-file-utils:
+# the MIME cache that `riff://` links are found through. OpenSSL is built into the app.
+depends=('alsa-lib' 'gtk3' 'webkit2gtk-4.1' 'gst-plugins-good' 'libayatana-appindicator'
+         'libxkbcommon-x11' 'dbus' 'desktop-file-utils')
+# clang, cmake, nasm and perl are for the C code that is built from source: openh264,
+# the vendored OpenSSL and liblzma.
+makedepends=('cargo' 'clang' 'cmake' 'nasm' 'perl' 'pkgconf')
+# Nothing shells out to mpv or ffmpeg. Optional: the system's yt-dlp for the sources that
+# use it (Bandcamp, SoundCloud, ...: the app downloads its own copy otherwise), parec to
+# recognize a song, xdg-open to open links.
+optdepends=('yt-dlp: the other sources that go through it, instead of the copy the app downloads'
+            'libpulse: Recognize song, through its parec'
+            'xdg-utils: open links in the browser')
+options=('!debug' '!lto')
+# The checksum is SKIP until a tag exists; see the top of this file. A local file with
+# this name beside the PKGBUILD is used as it is (packaging/arch/ci-check.sh does that).
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+# The app is not in the repository's workspace: it builds on its own from apps/riff.
+prepare() {
+  cd "$pkgname-$pkgver/apps/riff"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver/apps/riff"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver/apps/riff"
+  install -Dm755 target/release/riff "$pkgdir/usr/lib/riff/riff"
+  echo "Installed from the Arch package." > "$pkgdir/usr/lib/riff/pacman.txt"
+  chmod 644 "$pkgdir/usr/lib/riff/pacman.txt"
+  install -d "$pkgdir/usr/bin"
+  ln -s ../lib/riff/riff "$pkgdir/usr/bin/riff"
+  install -Dm644 linux/dev.riff.Riff.desktop "$pkgdir/usr/share/applications/dev.riff.Riff.desktop"
+  install -Dm644 assets/icon/icon.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/dev.riff.Riff.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 ../../LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-AGPL"
+  install -Dm644 linux/LICENSE-openssl.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE-openssl.txt"
+}

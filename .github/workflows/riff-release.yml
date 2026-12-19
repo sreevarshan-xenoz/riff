@@ -1,0 +1,460 @@
+name: Riff release
+
+# Builds, signs and publishes the Riff desktop app (apps/riff) from a tag v<version>:
+#   Windows  riff-setup-<version>.exe (Inno Setup), riff-portable-<version>.zip
+#   Linux    riff-<version>-linux-x86_64.tar.gz (install.sh), riff-portable-<version>-linux-x86_64.tar.gz,
+#            riff_<version>_amd64.deb, riff-<version>-1.x86_64.rpm, riff-<version>-linux-x86_64.AppImage
+# Every file gets a detached Ed25519 signature beside it, <file>.sig, made with the
+# repository secret RIFF_SIGNING_KEY. The app's updater installs nothing without one that
+# verifies against the key built into it (apps/riff/assets/update-key.hex).
+# The release is a draft until every file is attached, so the updater, which reads the
+# published releases, never sees one without them.
+#
+# Needs: the secret RIFF_SIGNING_KEY and the variable RIFF_MAINTAINER (docs/RELEASING.md).
+#
+# Only a tag push publishes. Every other run is a dry run: the same builds and packaging,
+# the files kept as workflow artifacts for 7 days, signed (to prove the signing and
+# verifying code) with a throwaway key made inside the job, never the secret. Nothing is
+# signed with RIFF_SIGNING_KEY, released or pushed. A dry run starts by hand (Actions >
+# Riff release > Run workflow; dry_run stays on) or on a pull request that touches the
+# release, its scripts or the packaging.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: build and package every file, sign with a throwaway key, publish nothing. Publishing is only by pushing a tag."
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - ".github/workflows/riff-release.yml"
+      - "scripts/riff-release-sign.mjs"
+      - "scripts/riff-pe-imports.mjs"
+      - "packaging/arch/**"
+      - "apps/riff/Cargo.toml"
+      - "apps/riff/linux/**"
+      - "apps/riff/installer/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: riff-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The version every job builds: the tag's on a tag push (which must be a plain version
+  # and match Cargo.toml), Cargo.toml's on a dry run.
+  plan:
+    name: version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - id: plan
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          cargo_ver=$(grep -m1 '^version' apps/riff/Cargo.toml | cut -d'"' -f2)
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            version=${GITHUB_REF_NAME#v}
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::tag $GITHUB_REF_NAME is not vX.Y.Z or vX.Y.Z-pre"; exit 1; }
+            [ "$cargo_ver" = "$version" ] || { echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml's $cargo_ver"; exit 1; }
+            echo "release of $version"
+          else
+            [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [ "$DRY_RUN" = true ] || { echo "::error::this workflow publishes only from a tag push; a manual run is a dry run (docs/RELEASING.md)"; exit 1; }
+            version=$cargo_ver
+            echo "dry run of $version, nothing will be published"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: windows (x64, MSVC)
+    needs: plan
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    defaults:
+      run:
+        working-directory: apps/riff
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # The plan job checked the tag against Cargo.toml; the installer script must name
+      # the same version too: the updater compares the tag with the version built into the app.
+      - name: Check the installer script's version
+        shell: bash
+        run: |
+          iss_ver=$(grep -m1 '#define AppVersion' installer/riff.iss | cut -d'"' -f2)
+          echo "version $VERSION, riff.iss $iss_ver"
+          [ "$iss_ver" = "$VERSION" ] || { echo "::error::riff.iss has $iss_ver, the version is $VERSION"; exit 1; }
+
+      # The runner's rustup; its default host on Windows is x86_64-pc-windows-msvc.
+      - name: Install Rust (MSVC)
+        shell: bash
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc -vV
+          rustc -vV | grep -q '^host: x86_64-pc-windows-msvc$'
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/riff
+          key: release
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # riff.exe must start on a PC with nothing else installed. A MinGW runtime DLL in
+      # its imports means the wrong toolchain built it. If it asks for WebView2Loader.dll
+      # (the MSVC build links the loader in, so it shouldn't), the DLL the build made is
+      # put beside it, where the installer script and the portable zip pick it up.
+      - name: Check what riff.exe needs beside it
+        shell: pwsh
+        run: |
+          $imports = node ..\..\scripts\riff-pe-imports.mjs target\release\riff.exe
+          if ($LASTEXITCODE) { exit 1 }
+          $imports
+          $mingw = $imports | Where-Object { $_ -match '^(libgcc|libstdc\+\+|libwinpthread)' }
+          if ($mingw) {
+            Write-Output "::error::riff.exe needs a MinGW runtime: $($mingw -join ', ')"
+            exit 1
+          }
+          if ($imports | Where-Object { $_ -match '^WebView2Loader\.dll' }) {
+            $dll = Get-ChildItem target\release\build -Recurse -Filter WebView2Loader.dll | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+            if (-not $dll) {
+              Write-Output "::error::riff.exe needs WebView2Loader.dll and the build has none"
+              exit 1
+            }
+            Copy-Item $dll.FullName target\release\WebView2Loader.dll
+            Write-Output "shipping WebView2Loader.dll beside riff.exe"
+          }
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$env:VERSION" installer\riff.iss
+          if ($LASTEXITCODE) { exit 1 }
+
+      # The portable zip: the exe, the marker that makes it portable, the license and
+      # where the app comes from, at the top of the zip (the updater looks for riff.exe there).
+      - name: Build the portable zip
+        shell: pwsh
+        run: |
+          $out = "installer\Output\portable"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $files = @("riff.exe", "portable.txt", "LICENSE", "LICENSE-AGPL", "UPSTREAM.md")
+          Copy-Item target\release\riff.exe, installer\portable.txt, LICENSE, UPSTREAM.md $out
+          Copy-Item ..\..\LICENSE (Join-Path $out "LICENSE-AGPL")
+          if (Test-Path target\release\WebView2Loader.dll) {
+            Copy-Item target\release\WebView2Loader.dll $out
+            $files += "WebView2Loader.dll"
+          }
+          & "$env:SystemRoot\System32\tar.exe" -a -c -f "installer\Output\riff-portable-$env:VERSION.zip" -C $out @files
+          if ($LASTEXITCODE) { exit 1 }
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: windows
+          path: |
+            apps/riff/installer/Output/riff-setup-${{ env.VERSION }}.exe
+            apps/riff/installer/Output/riff-portable-${{ env.VERSION }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: linux (x86_64)
+    needs: plan
+    # The oldest Ubuntu the runners offer, so the binary also runs where glibc is older.
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: apps/riff
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      # The .deb's maintainer, "Name <address>" (linux/deb.sh).
+      RIFF_MAINTAINER: ${{ vars.RIFF_MAINTAINER }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # A release needs the variable; a dry run says it is missing and uses a placeholder.
+      - name: Check the maintainer
+        run: |
+          if [ -z "$RIFF_MAINTAINER" ]; then
+            [ "$GITHUB_EVENT_NAME" != push ] || { echo "::error::set the repository variable RIFF_MAINTAINER (docs/RELEASING.md)"; exit 1; }
+            echo "::warning::the repository variable RIFF_MAINTAINER is not set: set it before the first release; this dry run's .deb has a placeholder"
+            echo "RIFF_MAINTAINER=Riff dry run <dry-run@example.com>" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -vV
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/riff
+          key: release
+
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev libdbus-1-dev dpkg-dev
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # OpenSSL is built in (Cargo.toml): a system libssl.so.3 it needed would keep the
+      # AppImage from starting where there's none.
+      - name: Check it doesn't link the system's OpenSSL
+        run: |
+          needed=$(readelf -d target/release/riff)
+          ! grep -E 'NEEDED.*lib(ssl|crypto)' <<< "$needed"
+
+      # The installer tarball: the binary, install.sh with the launcher and icon it
+      # installs, the license and where the app comes from. The portable one: the binary
+      # and the marker that makes it portable. The updater on Linux reads them too: each
+      # is one folder with the binary in it.
+      - name: Build the tarballs
+        run: |
+          dir="riff-$VERSION-linux-x86_64"
+          mkdir -p "out/$dir"
+          cp target/release/riff linux/install.sh linux/dev.riff.Riff.desktop LICENSE UPSTREAM.md linux/LICENSE-openssl.txt "out/$dir/"
+          cp ../../LICENSE "out/$dir/LICENSE-AGPL"
+          cp assets/icon/icon.png "out/$dir/dev.riff.Riff.png"
+          chmod 755 "out/$dir/riff" "out/$dir/install.sh"
+          tar -czf "out/$dir.tar.gz" -C out "$dir"
+          dir="riff-portable-$VERSION-linux-x86_64"
+          mkdir -p "out/$dir"
+          cp target/release/riff linux/portable.txt LICENSE UPSTREAM.md linux/LICENSE-openssl.txt "out/$dir/"
+          cp ../../LICENSE "out/$dir/LICENSE-AGPL"
+          chmod 755 "out/$dir/riff"
+          tar -czf "out/$dir.tar.gz" -C out "$dir"
+
+      - name: Build the .deb
+        run: sh linux/deb.sh target/release/riff "$VERSION" out
+
+      # appimagetool and the runtime it puts in front are pinned and checked. If this
+      # fails, the release goes ahead without the AppImage.
+      - name: Build the AppImage
+        continue-on-error: true
+        env:
+          RUNTIME_TAG: "20251108"
+        run: |
+          mkdir -p tools
+          get() { curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 -o "$1" "$2"; }
+          get tools/appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          get tools/runtime "https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_TAG/runtime-x86_64"
+          get tools/runtime.LICENSE "https://raw.githubusercontent.com/AppImage/type2-runtime/$RUNTIME_TAG/LICENSE"
+          printf '%s  %s\n' \
+            ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 tools/appimagetool \
+            2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d tools/runtime \
+            aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1 tools/runtime.LICENSE | sha256sum -c
+          chmod 755 tools/appimagetool
+          APPIMAGETOOL=$PWD/tools/appimagetool APPIMAGE_RUNTIME=$PWD/tools/runtime APPIMAGE_RUNTIME_LICENSE=$PWD/tools/runtime.LICENSE APPIMAGE_RUNTIME_TAG=$RUNTIME_TAG \
+            sh linux/appimage.sh target/release/riff "$VERSION" out
+
+      # The same binary, packaged in fedora:latest, then installed in a clean one to
+      # check that every library it asks for is found. fedora:latest moves under it: if
+      # this fails, the release goes ahead without the .rpm.
+      - name: Build the .rpm
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD/../..:/repo" -w /repo/apps/riff fedora:latest \
+            sh -c 'dnf install -yq rpm-build && sh linux/rpm.sh target/release/riff "$0" rpm-out' "$VERSION"
+          docker run --rm -v "$PWD/rpm-out:/out:ro" fedora:latest \
+            sh -c 'dnf install -yq /out/*.rpm && libs=$(ldd /usr/lib/riff/riff) && ! echo "$libs" | grep "not found" && test -f /usr/share/licenses/riff/LICENSE && test -f /usr/share/licenses/riff/LICENSE-AGPL'
+          cp rpm-out/riff-*.x86_64.rpm out/
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: linux
+          path: |
+            apps/riff/out/riff-${{ env.VERSION }}-linux-x86_64.tar.gz
+            apps/riff/out/riff-portable-${{ env.VERSION }}-linux-x86_64.tar.gz
+            apps/riff/out/riff_*_amd64.deb
+            apps/riff/out/riff-*.x86_64.rpm
+            apps/riff/out/riff-${{ env.VERSION }}-linux-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  # The Arch package (packaging/arch/PKGBUILD), built from this checkout in a clean
+  # archlinux container as a normal user with makepkg, installed, and its libraries
+  # checked. Dry runs only: a tag release does not build it, and nothing is published
+  # (the AUR is updated by hand after a release).
+  # continue-on-error: this job does not fail the run until it has been green once, on a
+  # pull request. Then delete the line.
+  arch-package:
+    name: arch package (dry run)
+    if: github.event_name != 'push'
+    needs: plan
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # The PKGBUILD's source is the tag's tarball; a file of that name beside it stands in,
+      # made from this checkout.
+      - name: Make the source tarball
+        run: |
+          pkgver=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
+          mkdir arch-work
+          cp packaging/arch/PKGBUILD arch-work/
+          git archive --prefix="riff-$pkgver/" -o "arch-work/riff-$pkgver.tar.gz" HEAD
+
+      - name: Build, install and check it in archlinux
+        run: |
+          docker run --rm -v "$PWD/arch-work:/work" -v "$PWD/packaging/arch/ci-check.sh:/ci-check.sh:ro" \
+            archlinux:latest bash /ci-check.sh "$VERSION"
+
+  # The files, checked and with their SHA256SUMS. Reads only; a dry run also proves the
+  # signing code here, with a key made for this run.
+  package:
+    name: check the files
+    needs: [plan, windows, linux]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      # For the signing script and the public key the signatures are checked against.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          path: files
+          merge-multiple: true
+
+      # The files every copy of the app can update from must all be there.
+      - name: Check the files
+        run: |
+          ls -l files
+          for name in "riff-setup-$VERSION.exe" "riff-portable-$VERSION.zip" "riff-$VERSION-linux-x86_64.tar.gz" "riff-portable-$VERSION-linux-x86_64.tar.gz" "riff_${VERSION}_amd64.deb"; do
+            [ -s "files/$name" ] || { echo "::error::$name is missing"; exit 1; }
+          done
+
+      # The app links riff-core (AGPL-3.0-only): every package carries both licence texts.
+      - name: Check the licence texts are in the files
+        run: |
+          has() { grep -qE "$2" <<< "$1" || { echo "::error::$3 lacks $2"; exit 1; }; }
+          z=$(unzip -Z1 "files/riff-portable-$VERSION.zip")
+          has "$z" '^LICENSE$' "the portable zip"; has "$z" '^LICENSE-AGPL$' "the portable zip"
+          for t in "riff-$VERSION-linux-x86_64" "riff-portable-$VERSION-linux-x86_64"; do
+            l=$(tar -tzf "files/$t.tar.gz")
+            has "$l" "^$t/LICENSE$" "$t.tar.gz"; has "$l" "^$t/LICENSE-AGPL$" "$t.tar.gz"; has "$l" "^$t/LICENSE-openssl.txt$" "$t.tar.gz"
+          done
+          d=$(dpkg-deb -c "files/riff_${VERSION}_amd64.deb")
+          has "$d" '/usr/share/doc/riff/LICENSE-GPL-3$' "the .deb"; has "$d" '/usr/share/doc/riff/LICENSE-AGPL-3$' "the .deb"
+
+      # Signed with the rest, so a changed list shows too.
+      - name: Write SHA256SUMS
+        run: (cd files && sha256sum -- * > ../SHA256SUMS) && mv SHA256SUMS files/SHA256SUMS && cat files/SHA256SUMS
+
+      # Dry runs only. A key made here, which the app does not trust: the signature must
+      # verify with its own public key and be refused against the app's.
+      - name: Dry run, sign with a throwaway key and verify
+        if: github.event_name != 'push'
+        run: |
+          key=$RUNNER_TEMP/dry-run.key
+          pub=$(node scripts/riff-release-sign.mjs keygen --out "$key")
+          mkdir signed && cp files/* signed/
+          node scripts/riff-release-sign.mjs sign signed/* --key "$key"
+          rm -f "$key"
+          mapfile -t assets < <(find signed -maxdepth 1 -type f ! -name '*.sig' | sort)
+          node scripts/riff-release-sign.mjs verify "${assets[@]}" --pub "$pub"
+          for file in "${assets[@]}"; do
+            [ "$(stat -c %s "$file.sig")" = 64 ] || { echo "::error::$file.sig is not 64 bytes"; exit 1; }
+          done
+          # (`! cmd` in the middle of a script never fails the step: test it with `if`.)
+          if node scripts/riff-release-sign.mjs verify "${assets[@]}" --pub apps/riff/assets/update-key.hex; then
+            echo "::error::the app's key accepted a signature made with a throwaway key"; exit 1
+          fi
+          {
+            echo "## Riff release dry run, version $VERSION"
+            echo "Nothing was published, and RIFF_SIGNING_KEY was not used. The files below are attached to this run as the artifact release-files (7 days), unsigned."
+            echo "The signing code was proved with a throwaway key: every file signed and verified, and the app's own key refused those signatures."
+            echo
+            echo '```'
+            cat files/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: release-files
+          path: files/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: sign and publish
+    # Only a tag push: never a dry run, a pull request or a manual run.
+    if: github.event_name == 'push'
+    needs: [plan, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # For the signing script and the public key the signatures are checked against.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: release-files
+          path: files
+
+      # The only step that sees the key.
+      - name: Sign every file
+        env:
+          RIFF_SIGNING_KEY: ${{ secrets.RIFF_SIGNING_KEY }}
+        run: |
+          [ -n "$RIFF_SIGNING_KEY" ] || { echo "::error::the repository secret RIFF_SIGNING_KEY is not set (docs/RELEASING.md)"; exit 1; }
+          node --version
+          node scripts/riff-release-sign.mjs sign files/*
+
+      # Against the key built into the app: a secret that isn't that key's private half
+      # would publish updates no copy accepts.
+      - name: Verify the signatures with the app's key
+        run: |
+          mapfile -t assets < <(find files -maxdepth 1 -type f ! -name '*.sig' | sort)
+          node scripts/riff-release-sign.mjs verify "${assets[@]}" --pub apps/riff/assets/update-key.hex
+          for file in "${assets[@]}"; do
+            [ "$(stat -c %s "$file.sig")" = 64 ] || { echo "::error::$file.sig is not 64 bytes"; exit 1; }
+          done
+
+      # A release written by hand for this tag (a draft, with notes) gets the files and
+      # is published; otherwise one is created with generated notes. A draft either way
+      # until every file is attached. A tag with a hyphen (v0.5.0-rc.1) is a pre-release
+      # and never "latest": the updater skips pre-releases, so no installed copy is offered it.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          pre=()
+          [[ "$tag" != *-* ]] || pre=(--prerelease)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" files/* --clobber
+          else
+            gh release create "$tag" files/* --draft --verify-tag "${pre[@]}" --title "Riff ${tag#v}" --generate-notes
+          fi
+          attached=$(gh release view "$tag" --json assets --jq '.assets | length')
+          have=$(find files -maxdepth 1 -type f | wc -l)
+          [ "$attached" -ge "$have" ] || { echo "::error::only $attached of $have files are attached"; exit 1; }
+          if [ ${#pre[@]} -gt 0 ]; then
+            gh release edit "$tag" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$tag" --draft=false --prerelease=false --latest
+          fi

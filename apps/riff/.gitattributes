@@ -1,0 +1,4 @@
+# Riff: a signature, and the file a test checks one against, are bytes. A checkout must
+# not change their line endings.
+*.sig binary
+src/testdata/release-signing.txt -text
